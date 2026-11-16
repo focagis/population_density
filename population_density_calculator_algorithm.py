@@ -4,14 +4,15 @@
 /***************************************************************************
  PopulationDensityCalculator
                                  A QGIS plugin
- Calculates maximum population density within the Outer Limit Ground Risk Buffer 
- and average population density within the adjacent area.
+
+ Calculates maximum population density within the Outer Limit Ground Risk
+ Buffer and average population density within the adjacent area.
 
                               -------------------
         begin                : 2026-10-05
         copyright            : (C) 2026 by BAZL
         email                : gis@bazl.admin.ch
- ***************************************************************************/
+***************************************************************************/
 """
 
 __author__ = "BAZL"
@@ -20,6 +21,9 @@ __copyright__ = "(C) 2026 by BAZL"
 
 __revision__ = "$Format:%H$"
 
+
+import os
+import processing
 
 from qgis.PyQt.QtCore import (
     QCoreApplication,
@@ -41,11 +45,10 @@ from qgis.core import (
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
+    QgsProcessingParameterVectorLayer,
     QgsVectorLayer,
     QgsWkbTypes
 )
-import os
-import processing
 
 
 class PopulationDensityCalculatorAlgorithm(
@@ -72,6 +75,7 @@ class PopulationDensityCalculatorAlgorithm(
         Define the algorithm inputs and output.
         """
 
+        # Feature source: supports "Selected features only".
         area_parameter = QgsProcessingParameterFeatureSource(
             self.INPUT_AREA,
             self.tr(
@@ -89,6 +93,8 @@ class PopulationDensityCalculatorAlgorithm(
                 "Operational Volume and the Ground Risk Buffer.\n\n"
                 "The input may contain a single polygon or multiple "
                 "polygons that form one polygon part after merging. "
+                "Enable 'Selected features only' to process only "
+                "the selected polygons.\n\n"
                 "A valid source CRS must be defined. The input is "
                 "reprojected to EPSG:2056 when necessary."
             )
@@ -98,14 +104,28 @@ class PopulationDensityCalculatorAlgorithm(
             area_parameter
         )
 
-        self.addParameter(
-            QgsProcessingParameterFeatureSource(
-                self.POP_DENSITY_LAYER,
-                self.tr(
-                    "Population Density Layer (SORA)"
-                ),
-                [QgsProcessing.TypeVectorPolygon]
+        # Vector layer: no "Selected features only" option.
+        population_parameter = QgsProcessingParameterVectorLayer(
+            self.POP_DENSITY_LAYER,
+            self.tr(
+                "Population Density Layer (SORA)"
+            ),
+            [QgsProcessing.TypeVectorPolygon]
+        )
+
+        population_parameter.setHelp(
+            self.tr(
+                "Polygon layer containing population density "
+                "in people per square kilometre. "
+                "The layer must use EPSG:2056 "
+                "(CH1903+ / LV95).\n\n"
+                "The complete layer is used, regardless of "
+                "any selected features."
             )
+        )
+
+        self.addParameter(
+            population_parameter
         )
 
         density_parameter = QgsProcessingParameterField(
@@ -200,26 +220,10 @@ class PopulationDensityCalculatorAlgorithm(
         )
 
         # ---------------------------------------------------------
-        # Resolve actual vector layers
+        # Validate Processing sources
         # ---------------------------------------------------------
 
-        area_layer = self.parameterAsVectorLayer(
-            parameters,
-            self.INPUT_AREA,
-            context
-        )
-
-        population_layer = self.parameterAsVectorLayer(
-            parameters,
-            self.POP_DENSITY_LAYER,
-            context
-        )
-
-        # ---------------------------------------------------------
-        # Validate input layers
-        # ---------------------------------------------------------
-
-        if area_source is None or area_layer is None:
+        if area_source is None:
             raise QgsProcessingException(
                 self.tr(
                     "The Outer Limit Ground Risk Buffer layer "
@@ -227,7 +231,7 @@ class PopulationDensityCalculatorAlgorithm(
                 )
             )
 
-        if population_source is None or population_layer is None:
+        if population_source is None:
             raise QgsProcessingException(
                 self.tr(
                     "The population density layer "
@@ -235,9 +239,50 @@ class PopulationDensityCalculatorAlgorithm(
                 )
             )
 
+        # ---------------------------------------------------------
+        # Create a working layer respecting the input selection
+        # ---------------------------------------------------------
 
+        feedback.pushInfo(
+            self.tr(
+                "Preparing the input area, respecting "
+                "'Selected features only' when enabled..."
+            )
+        )
 
-        # Round entered distance to one decimal
+        area_layer = area_source.materialize(
+            QgsFeatureRequest(),
+            feedback
+        )
+
+        if area_layer is None or not area_layer.isValid():
+            raise QgsProcessingException(
+                self.tr(
+                    "The input area could not be prepared."
+                )
+            )
+
+        if area_layer.featureCount() == 0:
+            raise QgsProcessingException(
+                self.tr(
+                    "The input area contains no features. "
+                    "If 'Selected features only' is enabled, "
+                    "select at least one polygon in the input layer."
+                )
+            )
+
+        feedback.pushInfo(
+            self.tr(
+                "Number of input features to process: {}"
+            ).format(
+                area_layer.featureCount()
+            )
+        )
+
+        # ---------------------------------------------------------
+        # Validate adjacent ground area width
+        # ---------------------------------------------------------
+
         adj_area_width_km = round(
             adj_area_width_km,
             1
@@ -246,11 +291,11 @@ class PopulationDensityCalculatorAlgorithm(
         if adj_area_width_km <= 0:
             raise QgsProcessingException(
                 self.tr(
-                    "The adjacent ground area width cannot be negative or 0."
+                    "The adjacent ground area width "
+                    "cannot be negative or 0."
                 )
             )
 
-        # Convert kilometres to metres
         adj_area_width_m = (
             adj_area_width_km * 1000.0
         )
@@ -271,7 +316,9 @@ class PopulationDensityCalculatorAlgorithm(
             )
 
         if (
-            population_layer.geometryType()
+            QgsWkbTypes.geometryType(
+                population_source.wkbType()
+            )
             != QgsWkbTypes.PolygonGeometry
         ):
             raise QgsProcessingException(
@@ -280,7 +327,6 @@ class PopulationDensityCalculatorAlgorithm(
                     "must be a polygon layer."
                 )
             )
-
 
         # ---------------------------------------------------------
         # Define target CRS
@@ -335,7 +381,6 @@ class PopulationDensityCalculatorAlgorithm(
             area_source.sourceCrs()
             == target_crs
         ):
-
             feedback.pushInfo(
                 self.tr(
                     "The Outer Limit Ground Risk Buffer already uses "
@@ -346,7 +391,6 @@ class PopulationDensityCalculatorAlgorithm(
             ovgrb_volume = area_layer
 
         else:
-
             feedback.pushInfo(
                 self.tr(
                     "Reprojecting the Outer Limit Ground Risk Buffer "
@@ -364,8 +408,6 @@ class PopulationDensityCalculatorAlgorithm(
                 context=context,
                 feedback=feedback
             )["OUTPUT"]
-       
-
 
         # ---------------------------------------------------------
         # Convert input geometries to 2D if necessary
@@ -375,7 +417,6 @@ class PopulationDensityCalculatorAlgorithm(
             QgsWkbTypes.hasZ(ovgrb_volume.wkbType())
             or QgsWkbTypes.hasM(ovgrb_volume.wkbType())
         ):
-
             feedback.pushInfo(
                 self.tr(
                     "Converting input geometries to 2D "
@@ -394,7 +435,8 @@ class PopulationDensityCalculatorAlgorithm(
                 context=context,
                 feedback=feedback
             )["OUTPUT"]
-         # ---------------------------------------------------------
+
+        # ---------------------------------------------------------
         # Dissolve input polygons and check polygon parts
         # ---------------------------------------------------------
 
@@ -434,7 +476,6 @@ class PopulationDensityCalculatorAlgorithm(
             },
             context=context,
             feedback=feedback
-
         )["OUTPUT"]
 
         # Dissolve can produce one multipart feature.
@@ -452,7 +493,6 @@ class PopulationDensityCalculatorAlgorithm(
         polygon_count = 0
 
         for feature in singlepart_area.getFeatures():
-
             if not feature.hasGeometry():
                 continue
 
@@ -493,6 +533,7 @@ class PopulationDensityCalculatorAlgorithm(
                 "one polygon part remains after merging."
             )
         )
+
         # ---------------------------------------------------------
         # Create Adjacent Area buffer
         # ---------------------------------------------------------
@@ -500,7 +541,7 @@ class PopulationDensityCalculatorAlgorithm(
         feedback.pushInfo(
             self.tr(
                 "Creating the buffer around "
-                "the Outer Limit Ground Risk Buffer ..."
+                "the Outer Limit Ground Risk Buffer..."
             )
         )
 
@@ -521,7 +562,7 @@ class PopulationDensityCalculatorAlgorithm(
         )["OUTPUT"]
 
         # ---------------------------------------------------------
-        # Select candidates for Outer Limit Ground Risk Buffer 
+        # Select candidates for Outer Limit Ground Risk Buffer
         # ---------------------------------------------------------
 
         feedback.pushInfo(
@@ -576,7 +617,7 @@ class PopulationDensityCalculatorAlgorithm(
         )
 
         # ---------------------------------------------------------
-        # Maximum density in Outer Limit Ground Risk Buffer 
+        # Maximum density in Outer Limit Ground Risk Buffer
         # ---------------------------------------------------------
 
         ovgrb_intersection = processing.run(
@@ -593,7 +634,6 @@ class PopulationDensityCalculatorAlgorithm(
         maximum_density = None
 
         for feature in ovgrb_intersection.getFeatures():
-
             value = feature[density_field]
 
             if value is None:
@@ -712,7 +752,6 @@ class PopulationDensityCalculatorAlgorithm(
         ring_count = 0
 
         for feature in ring_intersection.getFeatures():
-
             value = feature[density_field]
 
             if value is None:
@@ -730,13 +769,11 @@ class PopulationDensityCalculatorAlgorithm(
             ring_count += 1
 
         if ring_count > 0:
-
             avg_adj_area_density = (
                 ring_sum / ring_count
             )
 
         else:
-
             # No valid population-density values
             # exist inside the ring.
             avg_adj_area_density = None
@@ -748,7 +785,6 @@ class PopulationDensityCalculatorAlgorithm(
         output_geometry = None
 
         for feature in adj_area_ring.getFeatures():
-
             if not feature.hasGeometry():
                 continue
 
@@ -758,13 +794,11 @@ class PopulationDensityCalculatorAlgorithm(
                 continue
 
             if output_geometry is None:
-
                 output_geometry = QgsGeometry(
                     geometry
                 )
 
             else:
-
                 output_geometry = output_geometry.combine(
                     geometry
                 )
@@ -955,7 +989,6 @@ class PopulationDensityCalculatorAlgorithm(
         return "sora_tools"
 
     def tr(self, string):
-
         return QCoreApplication.translate(
             "Processing",
             string
@@ -965,18 +998,22 @@ class PopulationDensityCalculatorAlgorithm(
         return self.tr(
             """
             Calculates the maximum population density within the outer boundary of the Ground Risk Buffer and the average population density within the Adjacent Ground Area.
-            <b>Input Area Layer:</b> Select the complete ground area enclosed by the outer boundary of the Ground Risk Buffer.
-            A single polygon or multiple polygons that dissolve into one polygon are accepted. Interior holes are filled automatically, and height values are removed.
+
+            <b>Input Area Layer:</b> Select the complete ground area enclosed by the outer boundary of the Ground Risk Buffer. A single polygon or multiple polygons that dissolve into one polygon are accepted. Enable <i>Selected features only</i> to process only the selected polygons. Interior holes are filled automatically, and height values are removed.
+
             <b>Population Density Layer (SORA):</b> Download intrinsisches-bodenrisiko_sora_200_2056.gpkg (or intrinsisches-bodenrisiko_sora_100_2056.gpkg according to your procedures) from <a href="https://data.geo.admin.ch/browser/index.html#/collections/ch.bazl.intrinsisches-bodenrisiko_sora/items/intrinsisches-bodenrisiko_sora?.asset=asset-intrinsisches-bodenrisiko_sora_200_2056-gpkg">data.geo.admin.ch</a>, drag and drop it into QGIS, and select it.
+
             <b>Population density field:</b> Select <code>density_pop_km2</code>.
+
             <b>Adjacent ground area width (km):</b> Default: 5.0 km. Adjust to your assessment.
-            <b>Output Polygon with Density Statistics:</b> Keep as a temporary layer or choose e.g. Save to GeoPackage.
+
+            <b>Output Polygon with Density Statistics:</b> Keep as a temporary layer or choose e.g. save to GeoPackage.
+
             <b>Check Help Button below for more Information.</b>
             """
         )
-    
-    def helpUrl(self):
 
+    def helpUrl(self):
         return (
             "file:///"
             + os.path.join(
@@ -984,8 +1021,7 @@ class PopulationDensityCalculatorAlgorithm(
                 "help",
                 "calculate_population_density.html"
             ).replace("\\", "/")
-        )    
+        )
 
     def createInstance(self):
-
         return PopulationDensityCalculatorAlgorithm()
