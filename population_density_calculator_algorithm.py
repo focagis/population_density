@@ -12,6 +12,9 @@
         begin                : 2026-10-05
         copyright            : (C) 2026 by BAZL
         email                : gis@bazl.admin.ch
+
+
+# SPDX-License-Identifier: GPL-3.0-or-later
 ***************************************************************************/
 """
 
@@ -886,7 +889,7 @@ class PopulationDensityCalculatorAlgorithm(
         )
 
         area_field = QgsField(
-            "adj_area_km2 ",
+            "adj_area_km2",
             QVariant.Double
         )
 

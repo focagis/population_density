@@ -11,6 +11,8 @@
         begin                : 2026-10-05
         copyright            : (C) 2026 by BAZL
         email                : gis@bazl.admin.ch
+
+# SPDX-License-Identifier: GPL-3.0-or-later
  ***************************************************************************/
 """
 
