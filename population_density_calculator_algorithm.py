@@ -6,32 +6,36 @@
                                  A QGIS plugin
 
  Calculates maximum population density within the Outer Limit Ground Risk
- Buffer and average population density within the adjacent area.
+ Buffer and arithmetic average population density within the Adjacent Area.
 
-                              -------------------
+                             -------------------
         begin                : 2026-10-05
         copyright            : (C) 2026 by BAZL
         email                : gis@bazl.admin.ch
 
-
-# SPDX-License-Identifier: GPL-3.0-or-later
+ SPDX-License-Identifier: GPL-3.0-or-later
 ***************************************************************************/
 """
 
 __author__ = "BAZL"
 __date__ = "2026-10-05"
 __copyright__ = "(C) 2026 by BAZL"
-
 __revision__ = "$Format:%H$"
 
 
+import math
 import os
+
 import processing
 
 from qgis.PyQt.QtCore import (
     QCoreApplication,
-    QVariant
+    QTimer,
+    QUrl,
+    QVariant,
 )
+
+from qgis.PyQt.QtWidgets import QDoubleSpinBox
 
 from qgis.core import (
     QgsCoordinateReferenceSystem,
@@ -44,14 +48,153 @@ from qgis.core import (
     QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingException,
+    QgsProcessingParameterEnum,
     QgsProcessingParameterFeatureSink,
     QgsProcessingParameterFeatureSource,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
     QgsProcessingParameterVectorLayer,
+    QgsProcessingUtils,
     QgsVectorLayer,
-    QgsWkbTypes
+    QgsWkbTypes,
 )
+
+from qgis.gui import (
+    QgsAbstractProcessingParameterWidgetWrapper,
+    QgsProcessingGui,
+)
+
+
+class ConditionalBufferWidthWidgetWrapper(
+    QgsAbstractProcessingParameterWidgetWrapper
+):
+    """
+    Numeric widget for CV and GRB widths.
+
+    In the standard Processing dialog, the widget and its label
+    are shown only in Flight Geometry mode.
+
+    Values are preserved when the widget is hidden.
+    """
+
+    INPUT_TYPE_PARAMETER = "INPUT_TYPE"
+    FLIGHT_GEOMETRY_INDEX = 0
+
+    def __init__(
+        self,
+        param,
+        dialog,
+        row=0,
+        col=0,
+        **kwargs
+    ):
+        # The metadata factory passes a dialog, whereas the base
+        # constructor expects a Processing widget type.
+        dialog_name = dialog.__class__.__name__
+
+        if dialog_name == "BatchAlgorithmDialog":
+            widget_type = QgsProcessingGui.Batch
+        elif dialog_name == "ModelerParametersDialog":
+            widget_type = QgsProcessingGui.Modeler
+        else:
+            widget_type = QgsProcessingGui.Standard
+
+        super().__init__(
+            param,
+            widget_type
+        )
+
+        self.setDialog(dialog)
+
+        self._input_type_wrapper = None
+        self._spin_box = None
+
+    def createWidget(self):
+        self._spin_box = QDoubleSpinBox()
+        self._spin_box.setDecimals(1)
+        self._spin_box.setRange(
+            0.0,
+            1_000_000_000.0
+        )
+        self._spin_box.setSingleStep(1.0)
+        self._spin_box.setSuffix(" m")
+        self._spin_box.setValue(0.0)
+
+        self._spin_box.valueChanged.connect(
+            self._emit_value_changed
+        )
+
+        return self._spin_box
+
+    def _emit_value_changed(self, *args):
+        self.widgetValueHasChanged.emit(self)
+
+    def setWidgetValue(self, value, context):
+        try:
+            numeric_value = float(value)
+        except (TypeError, ValueError, OverflowError):
+            numeric_value = 0.0
+
+        if not math.isfinite(numeric_value):
+            numeric_value = 0.0
+
+        self._spin_box.setValue(numeric_value)
+
+    def widgetValue(self):
+        return self._spin_box.value()
+
+    def postInitialize(self, wrappers):
+        super().postInitialize(wrappers)
+
+        # Conditional visibility is intended for the standard dialog.
+        if self.type() != QgsProcessingGui.Standard:
+            return
+
+        for wrapper in wrappers:
+            definition = wrapper.parameterDefinition()
+
+            if (
+                definition is not None
+                and definition.name() == self.INPUT_TYPE_PARAMETER
+            ):
+                self._input_type_wrapper = wrapper
+
+                wrapper.widgetValueHasChanged.connect(
+                    self._update_visibility
+                )
+
+                break
+
+        self._update_visibility()
+
+        # Apply again once the dialog layout is initialized.
+        QTimer.singleShot(
+            0,
+            self._update_visibility
+        )
+
+    def _update_visibility(self, *args):
+        if self._input_type_wrapper is None:
+            return
+
+        value = self._input_type_wrapper.parameterValue()
+
+        try:
+            visible = (
+                int(value) == self.FLIGHT_GEOMETRY_INDEX
+            )
+        except (TypeError, ValueError):
+            visible = True
+
+        widget = self.wrappedWidget()
+
+        if widget is not None:
+            widget.setVisible(visible)
+
+        label = self.wrappedLabel()
+
+        if label is not None:
+            label.setVisible(visible)
 
 
 class PopulationDensityCalculatorAlgorithm(
@@ -60,66 +203,177 @@ class PopulationDensityCalculatorAlgorithm(
     """
     Calculates:
 
-    - maximum population density within the Outer Limit Ground Risk Buffer;
-    - arithmetic average population density within the Adjacent Area.
+    - maximum population density within the Outer Limit Ground
+      Risk Buffer;
+    - arithmetic average population density within the
+      Adjacent Area.
 
-    Population-density areas outside the population-density layer
-    are ignored.
+    Areas outside the population-density layer are ignored.
+
+    CV and GRB widths are entered in metres.
+    Adjacent Area width is entered in kilometres.
     """
 
     INPUT_AREA = "INPUT_AREA"
+    INPUT_TYPE = "INPUT_TYPE"
+    CV_WIDTH = "CV_WIDTH"
+    GRB_WIDTH = "GRB_WIDTH"
     POP_DENSITY_LAYER = "POP_DENSITY_LAYER"
     DENSITY_FIELD = "DENSITY_FIELD"
     ADJ_AREA_WIDTH = "ADJ_AREA_WIDTH"
     OUTPUT = "OUTPUT"
 
+    FLIGHT_GEOMETRY = 0
+    OUTER_LIMIT_GRB = 1
+
     def initAlgorithm(self, config=None):
         """
-        Define the algorithm inputs and output.
+        Define algorithm inputs and output.
         """
 
-        # Feature source: supports "Selected features only".
+        # ---------------------------------------------------------
+        # Input geometry
+        # ---------------------------------------------------------
+
         area_parameter = QgsProcessingParameterFeatureSource(
             self.INPUT_AREA,
-            self.tr(
-                "Input Area Layer "
-                "(Outer Limit Ground Risk Buffer)"
-            ),
+            self.tr("Input Geometry Layer"),
             [QgsProcessing.TypeVectorPolygon]
         )
 
         area_parameter.setHelp(
             self.tr(
-                "Polygon layer representing the complete ground area "
-                "enclosed by the outer boundary of the Ground Risk "
-                "Buffer. This includes the "
-                "Operational Volume and the Ground Risk Buffer.\n\n"
-                "The input may contain a single polygon or multiple "
-                "polygons that form one polygon part after merging. "
-                "Enable 'Selected features only' to process only "
-                "the selected polygons.\n\n"
+                "Polygon layer representing either the Flight Geometry "
+                "(Operational Volume) or an already prepared Outer Limit "
+                "Ground Risk Buffer.\n\n"
+                "Choose the corresponding Input Geometry Type below.\n\n"
+                "A single polygon or multiple polygons that dissolve "
+                "into one polygon part are accepted. Enable "
+                "'Selected features only' to process only the selected "
+                "polygons.\n\n"
+                "Interior holes are filled automatically. Z and M "
+                "values are removed.\n\n"
                 "A valid source CRS must be defined. The input is "
                 "reprojected to EPSG:2056 when necessary."
             )
         )
 
-        self.addParameter(
-            area_parameter
+        self.addParameter(area_parameter)
+
+        # ---------------------------------------------------------
+        # Input geometry type
+        # ---------------------------------------------------------
+
+        input_type_parameter = QgsProcessingParameterEnum(
+            self.INPUT_TYPE,
+            self.tr("Input Geometry Type"),
+            options=[
+                self.tr(
+                    "Flight Geometry (Operational Volume)"
+                ),
+                self.tr(
+                    "Outer Limit Ground Risk Buffer"
+                ),
+            ],
+            defaultValue=self.OUTER_LIMIT_GRB
         )
 
-        # Vector layer: no "Selected features only" option.
+        input_type_parameter.setHelp(
+            self.tr(
+                "Flight Geometry (Operational Volume): the input is "
+                "first buffered by the Contingency Volume width and "
+                "then by the Ground Risk Buffer width.\n\n"
+                "Outer Limit Ground Risk Buffer: the input already "
+                "represents the complete ground area enclosed by "
+                "the outer boundary of the Ground Risk Buffer. "
+                "No additional CV or GRB buffer is applied."
+            )
+        )
+
+        self.addParameter(input_type_parameter)
+
+        # ---------------------------------------------------------
+        # Contingency Volume width, metres
+        # ---------------------------------------------------------
+
+        cv_parameter = QgsProcessingParameterNumber(
+            self.CV_WIDTH,
+            self.tr("Contingency Volume width (m)"),
+            type=QgsProcessingParameterNumber.Double,
+            defaultValue=0.0,
+            minValue=0.0,
+            maxValue=1_000_000_000.0
+        )
+
+        cv_parameter.setMetadata({
+            "widget_wrapper": {
+                "class": ConditionalBufferWidthWidgetWrapper,
+                "decimals": 1,
+            }
+        })
+
+        cv_parameter.setHelp(
+            self.tr(
+                "Additional outward buffer distance in metres used "
+                "to create the Contingency Volume from the input.\n\n"
+                "A value of 0 applies no CV buffer. Use 0 if your "
+                "input already represents the Contingency Volume.\n\n"
+                "Only used in Flight Geometry (Operational Volume) "
+                "mode. In Outer Limit Ground Risk Buffer mode, "
+                "this value is ignored."
+            )
+        )
+
+        self.addParameter(cv_parameter)
+
+        # ---------------------------------------------------------
+        # Ground Risk Buffer width, metres
+        # ---------------------------------------------------------
+
+        grb_parameter = QgsProcessingParameterNumber(
+            self.GRB_WIDTH,
+            self.tr("Ground Risk Buffer width (m)"),
+            type=QgsProcessingParameterNumber.Double,
+            defaultValue=0.0,
+            minValue=0.0,
+            maxValue=1_000_000_000.0
+        )
+
+        grb_parameter.setMetadata({
+            "widget_wrapper": {
+                "class": ConditionalBufferWidthWidgetWrapper,
+                "decimals": 1,
+            }
+        })
+
+        grb_parameter.setHelp(
+            self.tr(
+                "Additional outward buffer distance in metres "
+                "applied to the Contingency Volume to create "
+                "the Outer Limit Ground Risk Buffer.\n\n"
+                "Must be greater than 0 in Flight Geometry "
+                "(Operational Volume) mode.\n\n"
+                "In Outer Limit Ground Risk Buffer mode, "
+                "this value is ignored."
+            )
+        )
+
+        self.addParameter(grb_parameter)
+
+        # ---------------------------------------------------------
+        # Population density layer
+        # ---------------------------------------------------------
+
         population_parameter = QgsProcessingParameterVectorLayer(
             self.POP_DENSITY_LAYER,
-            self.tr(
-                "Population Density Layer (SORA)"
-            ),
+            self.tr("Population Density Layer (SORA)"),
             [QgsProcessing.TypeVectorPolygon]
         )
 
         population_parameter.setHelp(
             self.tr(
                 "Polygon layer containing population density "
-                "in people per square kilometre. "
+                "in people per square kilometre.\n\n"
                 "The layer must use EPSG:2056 "
                 "(CH1903+ / LV95).\n\n"
                 "The complete layer is used, regardless of "
@@ -127,15 +381,16 @@ class PopulationDensityCalculatorAlgorithm(
             )
         )
 
-        self.addParameter(
-            population_parameter
-        )
+        self.addParameter(population_parameter)
+
+        # ---------------------------------------------------------
+        # Population density field
+        # ---------------------------------------------------------
 
         density_parameter = QgsProcessingParameterField(
             self.DENSITY_FIELD,
             self.tr(
-                "Population density field "
-                "(people/km2)"
+                "Population density field (people/km2)"
             ),
             parentLayerParameterName=self.POP_DENSITY_LAYER,
             type=QgsProcessingParameterField.Numeric
@@ -143,46 +398,200 @@ class PopulationDensityCalculatorAlgorithm(
 
         density_parameter.setHelp(
             self.tr(
-                "Select a numeric field containing "
-                "population density in people per "
-                "square kilometre."
+                "Select a numeric field containing population "
+                "density in people per square kilometre."
             )
         )
 
-        self.addParameter(
-            density_parameter
-        )
+        self.addParameter(density_parameter)
 
-        adj_area_parameter = QgsProcessingParameterNumber(
+        # ---------------------------------------------------------
+        # Adjacent Area width, kilometres
+        # ---------------------------------------------------------
+
+        adjacent_parameter = QgsProcessingParameterNumber(
             self.ADJ_AREA_WIDTH,
-            self.tr(
-                "Adjacent ground area width (km)"
-            ),
+            self.tr("Adjacent ground area width (km)"),
             type=QgsProcessingParameterNumber.Double,
             defaultValue=5.0,
             minValue=0.0
         )
 
-        adj_area_parameter.setMetadata({
+        adjacent_parameter.setMetadata({
             "widget_wrapper": {
                 "decimals": 1
             }
         })
 
-        self.addParameter(
-            adj_area_parameter
+        adjacent_parameter.setHelp(
+            self.tr(
+                "Width in kilometres of the Adjacent Ground Area "
+                "outside the Outer Limit Ground Risk Buffer.\n\n"
+                "Must be greater than 0. Default: 5.0 km."
+            )
         )
+
+        self.addParameter(adjacent_parameter)
+
+        # ---------------------------------------------------------
+        # Output
+        # ---------------------------------------------------------
 
         self.addParameter(
             QgsProcessingParameterFeatureSink(
                 self.OUTPUT,
                 self.tr(
-                    "Output Polygon with "
-                    "Density Statistics (in Attribute Table)"
+                    "Output Polygon with Density Statistics "
+                    "(in Attribute Table)"
                 ),
-                QgsProcessing.TypeVector
+                QgsProcessing.TypeVectorPolygon
             )
         )
+
+    def _run(
+        self,
+        algorithm_id,
+        parameters,
+        context,
+        feedback
+    ):
+        """
+        Run a child algorithm and return a QgsVectorLayer.
+
+        String output references are resolved through the same
+        Processing context.
+        """
+
+        if feedback.isCanceled():
+            raise QgsProcessingException(
+                self.tr(
+                    "Processing was canceled."
+                )
+            )
+
+        result = processing.run(
+            algorithm_id,
+            parameters,
+            context=context,
+            feedback=feedback,
+            is_child_algorithm=True
+        )
+
+        output = result.get("OUTPUT")
+
+        if isinstance(output, QgsVectorLayer):
+            output_layer = output
+
+        elif isinstance(output, str):
+            output_layer = QgsProcessingUtils.mapLayerFromString(
+                output,
+                context
+            )
+
+        else:
+            output_layer = None
+
+        if (
+            not isinstance(output_layer, QgsVectorLayer)
+            or not output_layer.isValid()
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The output of Processing algorithm '{}' "
+                    "could not be resolved to a valid vector layer."
+                ).format(algorithm_id)
+            )
+
+        return output_layer
+
+    def _buffer(
+        self,
+        layer,
+        distance_m,
+        context,
+        feedback
+    ):
+        """
+        Create a dissolved polygon buffer.
+        """
+
+        return self._run(
+            "native:buffer",
+            {
+                "INPUT": layer,
+                "DISTANCE": distance_m,
+                "SEGMENTS": 8,
+                "END_CAP_STYLE": 0,
+                "JOIN_STYLE": 0,
+                "MITER_LIMIT": 2,
+                "DISSOLVE": True,
+                "OUTPUT": "memory:",
+            },
+            context,
+            feedback
+        )
+
+    def _valid_density(self, value):
+        """
+        Return a finite non-negative density or None.
+        """
+
+        try:
+            density = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        if not math.isfinite(density) or density < 0:
+            return None
+
+        return density
+
+    def _has_positive_area(self, feature):
+        """
+        Check whether a feature contains non-empty polygon area.
+        """
+
+        if not feature.hasGeometry():
+            return False
+
+        geometry = feature.geometry()
+
+        return (
+            not geometry.isNull()
+            and not geometry.isEmpty()
+            and geometry.area() > 0
+        )
+
+    def _extract_candidates(
+        self,
+        source,
+        extent,
+        feedback
+    ):
+        """
+        Materialize population polygons intersecting an extent.
+        """
+
+        request = QgsFeatureRequest()
+        request.setFilterRect(extent)
+        request.setFlags(
+            QgsFeatureRequest.ExactIntersect
+        )
+
+        candidates = source.materialize(
+            request,
+            feedback
+        )
+
+        if candidates is None or not candidates.isValid():
+            raise QgsProcessingException(
+                self.tr(
+                    "Population-density candidate features "
+                    "could not be prepared."
+                )
+            )
+
+        return candidates
 
     def processAlgorithm(
         self,
@@ -195,7 +604,7 @@ class PopulationDensityCalculatorAlgorithm(
         """
 
         # ---------------------------------------------------------
-        # Read Processing sources
+        # Read inputs
         # ---------------------------------------------------------
 
         area_source = self.parameterAsSource(
@@ -204,7 +613,25 @@ class PopulationDensityCalculatorAlgorithm(
             context
         )
 
-        population_source = self.parameterAsSource(
+        input_type = self.parameterAsEnum(
+            parameters,
+            self.INPUT_TYPE,
+            context
+        )
+
+        cv_width_m = self.parameterAsDouble(
+            parameters,
+            self.CV_WIDTH,
+            context
+        )
+
+        grb_width_m = self.parameterAsDouble(
+            parameters,
+            self.GRB_WIDTH,
+            context
+        )
+
+        population_layer = self.parameterAsVectorLayer(
             parameters,
             self.POP_DENSITY_LAYER,
             context
@@ -216,39 +643,192 @@ class PopulationDensityCalculatorAlgorithm(
             context
         )
 
-        adj_area_width_km = self.parameterAsDouble(
+        adjacent_width_km = self.parameterAsDouble(
             parameters,
             self.ADJ_AREA_WIDTH,
             context
         )
 
         # ---------------------------------------------------------
-        # Validate Processing sources
+        # Validate sources
         # ---------------------------------------------------------
 
         if area_source is None:
             raise QgsProcessingException(
                 self.tr(
-                    "The Outer Limit Ground Risk Buffer layer "
-                    "could not be loaded."
+                    "The input geometry layer could not be loaded."
                 )
             )
 
-        if population_source is None:
+        if (
+            population_layer is None
+            or not population_layer.isValid()
+        ):
             raise QgsProcessingException(
                 self.tr(
-                    "The population density layer "
-                    "could not be loaded."
+                    "The population density layer could not be loaded."
+                )
+            )
+
+        if (
+            QgsWkbTypes.geometryType(area_source.wkbType())
+            != QgsWkbTypes.PolygonGeometry
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The input geometry layer must be a polygon layer."
+                )
+            )
+
+        if (
+            population_layer.geometryType()
+            != QgsWkbTypes.PolygonGeometry
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The population density layer must be "
+                    "a polygon layer."
+                )
+            )
+
+        if (
+            population_layer.fields().indexFromName(density_field)
+            < 0
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The selected population density field "
+                    "does not exist."
+                )
+            )
+
+        if input_type not in (
+            self.FLIGHT_GEOMETRY,
+            self.OUTER_LIMIT_GRB
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The selected input geometry type is not valid."
                 )
             )
 
         # ---------------------------------------------------------
-        # Create a working layer respecting the input selection
+        # Validate widths
+        # ---------------------------------------------------------
+
+        if not math.isfinite(adjacent_width_km):
+            raise QgsProcessingException(
+                self.tr(
+                    "The adjacent ground area width must be "
+                    "a finite number."
+                )
+            )
+
+        adjacent_width_km = round(
+            adjacent_width_km,
+            1
+        )
+
+        if adjacent_width_km <= 0:
+            raise QgsProcessingException(
+                self.tr(
+                    "The adjacent ground area width "
+                    "must be greater than 0."
+                )
+            )
+
+        if input_type == self.OUTER_LIMIT_GRB:
+            # Preserve the GUI values, but do not use them.
+            cv_width_m = 0.0
+            grb_width_m = 0.0
+
+        else:
+            if (
+                not math.isfinite(cv_width_m)
+                or not math.isfinite(grb_width_m)
+            ):
+                raise QgsProcessingException(
+                    self.tr(
+                        "CV and GRB widths must be finite numbers."
+                    )
+                )
+
+            if cv_width_m < 0:
+                raise QgsProcessingException(
+                    self.tr(
+                        "The Contingency Volume width "
+                        "cannot be negative."
+                    )
+                )
+
+            cv_width_m = round(
+                cv_width_m,
+                1
+            )
+
+            grb_width_m = round(
+                grb_width_m,
+                1
+            )
+
+            if grb_width_m <= 0:
+                raise QgsProcessingException(
+                    self.tr(
+                        "The Ground Risk Buffer width must be "
+                        "greater than 0 when processing "
+                        "Flight Geometry (Operational Volume)."
+                    )
+                )
+
+        adjacent_width_m = (
+            adjacent_width_km * 1000.0
+        )
+
+        # ---------------------------------------------------------
+        # Validate CRS
+        # ---------------------------------------------------------
+
+        target_crs = QgsCoordinateReferenceSystem(
+            "EPSG:2056"
+        )
+
+        if not target_crs.isValid():
+            raise QgsProcessingException(
+                self.tr(
+                    "The target CRS EPSG:2056 could not be loaded."
+                )
+            )
+
+        if not area_source.sourceCrs().isValid():
+            raise QgsProcessingException(
+                self.tr(
+                    "The input geometry layer has no valid CRS. "
+                    "Define the correct source CRS before running "
+                    "this algorithm."
+                )
+            )
+
+        if population_layer.crs() != target_crs:
+            raise QgsProcessingException(
+                self.tr(
+                    "The population density layer must use "
+                    "EPSG:2056 (CH1903+ / LV95)."
+                )
+            )
+
+        feedback.pushInfo(
+            self.tr(
+                "Target CRS: EPSG:2056 - CH1903+ / LV95."
+            )
+        )
+
+        # ---------------------------------------------------------
+        # Prepare input, respecting selected features
         # ---------------------------------------------------------
 
         feedback.pushInfo(
             self.tr(
-                "Preparing the input area, respecting "
+                "Preparing the input geometry, respecting "
                 "'Selected features only' when enabled..."
             )
         )
@@ -261,16 +841,16 @@ class PopulationDensityCalculatorAlgorithm(
         if area_layer is None or not area_layer.isValid():
             raise QgsProcessingException(
                 self.tr(
-                    "The input area could not be prepared."
+                    "The input geometry could not be prepared."
                 )
             )
 
         if area_layer.featureCount() == 0:
             raise QgsProcessingException(
                 self.tr(
-                    "The input area contains no features. "
-                    "If 'Selected features only' is enabled, "
-                    "select at least one polygon in the input layer."
+                    "The input contains no features. If "
+                    "'Selected features only' is enabled, "
+                    "select at least one polygon."
                 )
             )
 
@@ -283,164 +863,55 @@ class PopulationDensityCalculatorAlgorithm(
         )
 
         # ---------------------------------------------------------
-        # Validate adjacent ground area width
+        # Reproject input
         # ---------------------------------------------------------
 
-        adj_area_width_km = round(
-            adj_area_width_km,
-            1
-        )
-
-        if adj_area_width_km <= 0:
-            raise QgsProcessingException(
-                self.tr(
-                    "The adjacent ground area width "
-                    "cannot be negative or 0."
-                )
-            )
-
-        adj_area_width_m = (
-            adj_area_width_km * 1000.0
-        )
-
-        # ---------------------------------------------------------
-        # Validate geometry types
-        # ---------------------------------------------------------
-
-        if (
-            area_layer.geometryType()
-            != QgsWkbTypes.PolygonGeometry
-        ):
-            raise QgsProcessingException(
-                self.tr(
-                    "The Outer Limit Ground Risk Buffer layer "
-                    "must be a polygon layer."
-                )
-            )
-
-        if (
-            QgsWkbTypes.geometryType(
-                population_source.wkbType()
-            )
-            != QgsWkbTypes.PolygonGeometry
-        ):
-            raise QgsProcessingException(
-                self.tr(
-                    "The population density layer "
-                    "must be a polygon layer."
-                )
-            )
-
-        # ---------------------------------------------------------
-        # Define target CRS
-        # ---------------------------------------------------------
-
-        target_crs = QgsCoordinateReferenceSystem(
-            "EPSG:2056"
-        )
-
-        if not target_crs.isValid():
-            raise QgsProcessingException(
-                self.tr(
-                    "The target CRS EPSG:2056 "
-                    "could not be loaded."
-                )
-            )
-
-        feedback.pushInfo(
-            self.tr(
-                "Target CRS for the calculation: "
-                "EPSG:2056 - CH1903+ / LV95"
-            )
-        )
-
-        # ---------------------------------------------------------
-        # Population-density layer must be EPSG:2056
-        # ---------------------------------------------------------
-
-        if (
-            population_source.sourceCrs()
-            != target_crs
-        ):
-            raise QgsProcessingException(
-                self.tr(
-                    "The population density layer must use "
-                    "EPSG:2056 (CH1903+ / LV95)."
-                )
-            )
-
-        feedback.pushInfo(
-            self.tr(
-                "The population density layer uses "
-                "EPSG:2056."
-            )
-        )
-
-        # ---------------------------------------------------------
-        # Reproject Outer Limit Ground Risk Buffer to EPSG:2056
-        # ---------------------------------------------------------
-
-        if (
-            area_source.sourceCrs()
-            == target_crs
-        ):
+        if area_layer.crs() != target_crs:
             feedback.pushInfo(
                 self.tr(
-                    "The Outer Limit Ground Risk Buffer already uses "
-                    "EPSG:2056."
+                    "Reprojecting the input geometry to EPSG:2056..."
                 )
             )
 
-            ovgrb_volume = area_layer
-
-        else:
-            feedback.pushInfo(
-                self.tr(
-                    "Reprojecting the Outer Limit Ground Risk Buffer "
-                    "to EPSG:2056..."
-                )
-            )
-
-            ovgrb_volume = processing.run(
+            area_layer = self._run(
                 "native:reprojectlayer",
                 {
                     "INPUT": area_layer,
                     "TARGET_CRS": target_crs,
-                    "OUTPUT": "memory:"
+                    "OUTPUT": "memory:",
                 },
-                context=context,
-                feedback=feedback
-            )["OUTPUT"]
+                context,
+                feedback
+            )
 
         # ---------------------------------------------------------
-        # Convert input geometries to 2D if necessary
+        # Remove Z/M values
         # ---------------------------------------------------------
 
         if (
-            QgsWkbTypes.hasZ(ovgrb_volume.wkbType())
-            or QgsWkbTypes.hasM(ovgrb_volume.wkbType())
+            QgsWkbTypes.hasZ(area_layer.wkbType())
+            or QgsWkbTypes.hasM(area_layer.wkbType())
         ):
             feedback.pushInfo(
                 self.tr(
-                    "Converting input geometries to 2D "
-                    "by removing Z and M values..."
+                    "Removing Z and M values..."
                 )
             )
 
-            ovgrb_volume = processing.run(
+            area_layer = self._run(
                 "native:dropmzvalues",
                 {
-                    "INPUT": ovgrb_volume,
+                    "INPUT": area_layer,
                     "DROP_Z_VALUES": True,
                     "DROP_M_VALUES": True,
-                    "OUTPUT": "memory:"
+                    "OUTPUT": "memory:",
                 },
-                context=context,
-                feedback=feedback
-            )["OUTPUT"]
+                context,
+                feedback
+            )
 
         # ---------------------------------------------------------
-        # Dissolve input polygons and check polygon parts
+        # Dissolve input polygons
         # ---------------------------------------------------------
 
         feedback.pushInfo(
@@ -449,19 +920,19 @@ class PopulationDensityCalculatorAlgorithm(
             )
         )
 
-        dissolved_area = processing.run(
+        dissolved_area = self._run(
             "native:dissolve",
             {
-                "INPUT": ovgrb_volume,
+                "INPUT": area_layer,
                 "FIELD": [],
-                "OUTPUT": "memory:"
+                "OUTPUT": "memory:",
             },
-            context=context,
-            feedback=feedback
-        )["OUTPUT"]
+            context,
+            feedback
+        )
 
         # ---------------------------------------------------------
-        # Remove all interior holes from the dissolved area
+        # Remove interior holes
         # ---------------------------------------------------------
 
         feedback.pushInfo(
@@ -470,184 +941,195 @@ class PopulationDensityCalculatorAlgorithm(
             )
         )
 
-        dissolved_area = processing.run(
+        dissolved_area = self._run(
             "native:deleteholes",
             {
                 "INPUT": dissolved_area,
                 "MIN_AREA": 0.0,
-                "OUTPUT": "memory:"
+                "OUTPUT": "memory:",
             },
-            context=context,
-            feedback=feedback
-        )["OUTPUT"]
+            context,
+            feedback
+        )
 
-        # Dissolve can produce one multipart feature.
-        # Split it into individual polygon parts for validation.
-        singlepart_area = processing.run(
+        # ---------------------------------------------------------
+        # Validate polygon parts
+        # ---------------------------------------------------------
+
+        singlepart_area = self._run(
             "native:multiparttosingleparts",
             {
                 "INPUT": dissolved_area,
-                "OUTPUT": "memory:"
+                "OUTPUT": "memory:",
             },
-            context=context,
-            feedback=feedback
-        )["OUTPUT"]
+            context,
+            feedback
+        )
 
         polygon_count = 0
 
         for feature in singlepart_area.getFeatures():
-            if not feature.hasGeometry():
-                continue
+            if feedback.isCanceled():
+                return {}
 
-            geometry = feature.geometry()
-
-            if geometry.isNull() or geometry.isEmpty():
-                continue
-
-            if geometry.area() <= 0:
-                continue
-
-            polygon_count += 1
+            if self._has_positive_area(feature):
+                polygon_count += 1
 
         if polygon_count == 0:
             raise QgsProcessingException(
                 self.tr(
-                    "The input does not contain a "
-                    "non-empty polygon area."
+                    "The input does not contain a non-empty "
+                    "polygon area."
                 )
             )
 
         if polygon_count > 1:
             raise QgsProcessingException(
                 self.tr(
-                    "The input contains {} separate polygon "
-                    "parts after merging. Provide a single "
-                    "polygon area or polygons that merge "
-                    "into one polygon part."
-                ).format(polygon_count)
+                    "The input contains {} separate polygon parts "
+                    "after merging. Provide a single polygon area "
+                    "or polygons that merge into one polygon part."
+                ).format(
+                    polygon_count
+                )
             )
-
-        # Use the dissolved area for all subsequent calculations.
-        ovgrb_volume = dissolved_area
 
         feedback.pushInfo(
             self.tr(
-                "Input validation successful: "
-                "one polygon part remains after merging."
+                "Input validation successful: one polygon "
+                "part remains after merging."
             )
         )
 
         # ---------------------------------------------------------
-        # Create Adjacent Area buffer
+        # Create Outer Limit Ground Risk Buffer
+        # ---------------------------------------------------------
+
+        if input_type == self.FLIGHT_GEOMETRY:
+            input_type_label = (
+                "Flight Geometry (Operational Volume)"
+            )
+
+            if cv_width_m > 0:
+                feedback.pushInfo(
+                    self.tr(
+                        "Creating the Contingency Volume "
+                        "with a buffer width of {} m..."
+                    ).format(
+                        cv_width_m
+                    )
+                )
+
+                contingency_volume = self._buffer(
+                    dissolved_area,
+                    cv_width_m,
+                    context,
+                    feedback
+                )
+
+            else:
+                feedback.pushInfo(
+                    self.tr(
+                        "CV width is 0 m. No additional "
+                        "Contingency Volume buffer is applied."
+                    )
+                )
+
+                contingency_volume = dissolved_area
+
+            feedback.pushInfo(
+                self.tr(
+                    "Creating the Outer Limit Ground Risk Buffer "
+                    "with a buffer width of {} m..."
+                ).format(
+                    grb_width_m
+                )
+            )
+
+            ovgrb_volume = self._buffer(
+                contingency_volume,
+                grb_width_m,
+                context,
+                feedback
+            )
+
+            # Use the complete area enclosed by the outer boundary.
+            ovgrb_volume = self._run(
+                "native:deleteholes",
+                {
+                    "INPUT": ovgrb_volume,
+                    "MIN_AREA": 0.0,
+                    "OUTPUT": "memory:",
+                },
+                context,
+                feedback
+            )
+
+        else:
+            input_type_label = (
+                "Outer Limit Ground Risk Buffer"
+            )
+
+            ovgrb_volume = dissolved_area
+
+            feedback.pushInfo(
+                self.tr(
+                    "Using the input as the Outer Limit Ground "
+                    "Risk Buffer. CV and GRB widths are ignored."
+                )
+            )
+
+        # ---------------------------------------------------------
+        # Maximum density within Outer Limit GRB
         # ---------------------------------------------------------
 
         feedback.pushInfo(
             self.tr(
-                "Creating the buffer around "
-                "the Outer Limit Ground Risk Buffer..."
+                "Selecting population features for the "
+                "Outer Limit Ground Risk Buffer..."
             )
         )
 
-        buffered_area = processing.run(
-            "native:buffer",
-            {
-                "INPUT": ovgrb_volume,
-                "DISTANCE": adj_area_width_m,
-                "SEGMENTS": 8,
-                "END_CAP_STYLE": 0,
-                "JOIN_STYLE": 0,
-                "MITER_LIMIT": 2,
-                "DISSOLVE": True,
-                "OUTPUT": "memory:"
-            },
-            context=context,
-            feedback=feedback
-        )["OUTPUT"]
-
-        # ---------------------------------------------------------
-        # Select candidates for Outer Limit Ground Risk Buffer
-        # ---------------------------------------------------------
+        ovgrb_candidates = self._extract_candidates(
+            population_layer,
+            ovgrb_volume.extent(),
+            feedback
+        )
 
         feedback.pushInfo(
             self.tr(
-                "Selecting population features "
-                "for the Outer Limit Ground Risk Buffer..."
-            )
-        )
-
-        ovgrb_request = QgsFeatureRequest()
-
-        ovgrb_request.setFilterRect(
-            ovgrb_volume.extent()
-        )
-
-        ovgrb_request.setFlags(
-            QgsFeatureRequest.ExactIntersect
-        )
-
-        ovgrb_candidates = QgsVectorLayer(
-            "Polygon?crs={}&index=yes".format(
-                population_source.sourceCrs().authid()
-            ),
-            "ovgrb_candidates",
-            "memory"
-        )
-
-        ovgrb_candidates.dataProvider().addAttributes(
-            population_source.fields()
-        )
-
-        ovgrb_candidates.updateFields()
-
-        ovgrb_candidate_features = list(
-            population_source.getFeatures(
-                ovgrb_request
-            )
-        )
-
-        ovgrb_candidates.dataProvider().addFeatures(
-            ovgrb_candidate_features
-        )
-
-        ovgrb_candidates.updateExtents()
-
-        feedback.pushInfo(
-            self.tr(
-                "ovgrb candidates: {}"
+                "Outer Limit GRB candidates: {}"
             ).format(
-                len(ovgrb_candidate_features)
+                ovgrb_candidates.featureCount()
             )
         )
 
-        # ---------------------------------------------------------
-        # Maximum density in Outer Limit Ground Risk Buffer
-        # ---------------------------------------------------------
-
-        ovgrb_intersection = processing.run(
+        ovgrb_intersection = self._run(
             "native:intersection",
             {
                 "INPUT": ovgrb_candidates,
                 "OVERLAY": ovgrb_volume,
-                "OUTPUT": "memory:"
+                "OVERLAY_FIELDS": [],
+                "OUTPUT": "memory:",
             },
-            context=context,
-            feedback=feedback
-        )["OUTPUT"]
+            context,
+            feedback
+        )
 
         maximum_density = None
 
         for feature in ovgrb_intersection.getFeatures():
-            value = feature[density_field]
+            if feedback.isCanceled():
+                return {}
+
+            if not self._has_positive_area(feature):
+                continue
+
+            value = self._valid_density(
+                feature[density_field]
+            )
 
             if value is None:
-                continue
-
-            try:
-                value = float(value)
-            except (TypeError, ValueError):
-                continue
-
-            if value < 0:
                 continue
 
             if (
@@ -662,243 +1144,264 @@ class PopulationDensityCalculatorAlgorithm(
 
         feedback.pushInfo(
             self.tr(
-                "Creating the adjacent area ring..."
+                "Creating the Adjacent Area with a width of {} km..."
+            ).format(
+                adjacent_width_km
             )
         )
 
-        adj_area_ring = processing.run(
+        buffered_area = self._buffer(
+            ovgrb_volume,
+            adjacent_width_m,
+            context,
+            feedback
+        )
+
+        adjacent_ring = self._run(
             "native:difference",
             {
                 "INPUT": buffered_area,
                 "OVERLAY": ovgrb_volume,
-                "OUTPUT": "memory:"
+                "OUTPUT": "memory:",
             },
-            context=context,
-            feedback=feedback
-        )["OUTPUT"]
+            context,
+            feedback
+        )
 
         # ---------------------------------------------------------
-        # Select candidates for adjacent area ring
+        # Population-density features in Adjacent Area
         # ---------------------------------------------------------
 
         feedback.pushInfo(
             self.tr(
-                "Selecting population features "
-                "for the adjacent area ring..."
+                "Selecting population features for the Adjacent Area..."
             )
         )
 
-        ring_request = QgsFeatureRequest()
-
-        ring_request.setFilterRect(
-            adj_area_ring.extent()
+        ring_candidates = self._extract_candidates(
+            population_layer,
+            adjacent_ring.extent(),
+            feedback
         )
-
-        ring_request.setFlags(
-            QgsFeatureRequest.ExactIntersect
-        )
-
-        ring_candidates = QgsVectorLayer(
-            "Polygon?crs={}&index=yes".format(
-                population_source.sourceCrs().authid()
-            ),
-            "ring_candidates",
-            "memory"
-        )
-
-        ring_candidates.dataProvider().addAttributes(
-            population_source.fields()
-        )
-
-        ring_candidates.updateFields()
-
-        ring_candidate_features = list(
-            population_source.getFeatures(
-                ring_request
-            )
-        )
-
-        ring_candidates.dataProvider().addFeatures(
-            ring_candidate_features
-        )
-
-        ring_candidates.updateExtents()
 
         feedback.pushInfo(
             self.tr(
-                "Ring candidates: {}"
+                "Adjacent Area candidates: {}"
             ).format(
-                len(ring_candidate_features)
+                ring_candidates.featureCount()
             )
         )
 
-        # ---------------------------------------------------------
-        # Intersect adjacent area ring with density layer
-        # ---------------------------------------------------------
-
-        ring_intersection = processing.run(
+        ring_intersection = self._run(
             "native:intersection",
             {
                 "INPUT": ring_candidates,
-                "OVERLAY": adj_area_ring,
-                "OUTPUT": "memory:"
+                "OVERLAY": adjacent_ring,
+                "OVERLAY_FIELDS": [],
+                "OUTPUT": "memory:",
             },
-            context=context,
-            feedback=feedback
-        )["OUTPUT"]
+            context,
+            feedback
+        )
 
         # ---------------------------------------------------------
-        # Arithmetic average density in Adjacent Area
+        # Arithmetic average, not area-weighted
         # ---------------------------------------------------------
 
         ring_sum = 0.0
         ring_count = 0
 
         for feature in ring_intersection.getFeatures():
-            value = feature[density_field]
+            if feedback.isCanceled():
+                return {}
+
+            if not self._has_positive_area(feature):
+                continue
+
+            value = self._valid_density(
+                feature[density_field]
+            )
 
             if value is None:
-                continue
-
-            try:
-                value = float(value)
-            except (TypeError, ValueError):
-                continue
-
-            if value < 0:
                 continue
 
             ring_sum += value
             ring_count += 1
 
         if ring_count > 0:
-            avg_adj_area_density = (
+            average_density = (
                 ring_sum / ring_count
             )
-
         else:
-            # No valid population-density values
-            # exist inside the ring.
-            avg_adj_area_density = None
+            average_density = None
 
-        # ---------------------------------------------------------
-        # Create output geometry
-        # ---------------------------------------------------------
-
-        output_geometry = None
-
-        for feature in adj_area_ring.getFeatures():
-            if not feature.hasGeometry():
-                continue
-
-            geometry = feature.geometry()
-
-            if geometry is None or geometry.isEmpty():
-                continue
-
-            if output_geometry is None:
-                output_geometry = QgsGeometry(
-                    geometry
-                )
-
-            else:
-                output_geometry = output_geometry.combine(
-                    geometry
-                )
-
-        if output_geometry is None:
-            raise QgsProcessingException(
+        if maximum_density is None:
+            feedback.pushWarning(
                 self.tr(
-                    "The adjacent area output geometry "
-                    "is empty."
+                    "No valid population-density values were found "
+                    "within the Outer Limit Ground Risk Buffer. "
+                    "The maximum density will be NULL."
                 )
             )
 
-        output_geometry = (
-            output_geometry.makeValid()
-        )
+        if average_density is None:
+            feedback.pushWarning(
+                self.tr(
+                    "No valid population-density values were found "
+                    "within the Adjacent Area. "
+                    "The average density will be NULL."
+                )
+            )
 
-        if output_geometry is None:
+        # ---------------------------------------------------------
+        # Build output geometry
+        # ---------------------------------------------------------
+
+        geometries = []
+
+        for feature in adjacent_ring.getFeatures():
+            if feedback.isCanceled():
+                return {}
+
+            if self._has_positive_area(feature):
+                geometries.append(
+                    QgsGeometry(
+                        feature.geometry()
+                    )
+                )
+
+        if not geometries:
             raise QgsProcessingException(
                 self.tr(
-                    "The adjacent area output geometry "
+                    "The Adjacent Area output geometry is empty."
+                )
+            )
+
+        output_geometry = QgsGeometry.unaryUnion(
+            geometries
+        )
+
+        if (
+            output_geometry.isNull()
+            or output_geometry.isEmpty()
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The Adjacent Area output geometry "
+                    "could not be created."
+                )
+            )
+
+        output_geometry = output_geometry.makeValid()
+
+        if (
+            output_geometry.isNull()
+            or output_geometry.isEmpty()
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The Adjacent Area output geometry "
                     "could not be made valid."
                 )
             )
 
-        if output_geometry.isEmpty():
+        if (
+            QgsWkbTypes.geometryType(
+                output_geometry.wkbType()
+            )
+            != QgsWkbTypes.PolygonGeometry
+        ):
             raise QgsProcessingException(
                 self.tr(
-                    "The adjacent area output geometry "
-                    "is empty."
+                    "The resulting Adjacent Area geometry "
+                    "is not a polygon geometry."
                 )
             )
 
+        if not output_geometry.convertToMultiType():
+            raise QgsProcessingException(
+                self.tr(
+                    "The Adjacent Area geometry could not "
+                    "be converted to a multipolygon."
+                )
+            )
+
+        output_area_km2 = (
+            output_geometry.area() / 1_000_000.0
+        )
+
         # ---------------------------------------------------------
-        # Create output fields
+        # Define output fields
         # ---------------------------------------------------------
 
         output_fields = QgsFields()
 
-        area_type_field = QgsField(
-            "area_type",
-            QVariant.String
+        output_fields.append(
+            QgsField(
+                "input_type",
+                QVariant.String
+            )
         )
 
         output_fields.append(
-            area_type_field
-        )
-
-        adj_area_field = QgsField(
-            "adj_gnd_area_width_km",
-            QVariant.Double
-        )
-
-        adj_area_field.setPrecision(
-            3
+            QgsField(
+                "cv_width_m",
+                QVariant.Double,
+                len=20,
+                prec=1
+            )
         )
 
         output_fields.append(
-            adj_area_field
-        )
-
-        max_density_field = QgsField(
-            "max_density_ppl_km2_in_ovgrb",
-            QVariant.Double
-        )
-
-        max_density_field.setPrecision(
-            2
+            QgsField(
+                "grb_width_m",
+                QVariant.Double,
+                len=20,
+                prec=1
+            )
         )
 
         output_fields.append(
-            max_density_field
-        )
-
-        average_density_field = QgsField(
-            "avg_density_ppl_km2_adj",
-            QVariant.Double
-        )
-
-        average_density_field.setPrecision(
-            2
+            QgsField(
+                "area_type",
+                QVariant.String
+            )
         )
 
         output_fields.append(
-            average_density_field
-        )
-
-        area_field = QgsField(
-            "adj_area_km2",
-            QVariant.Double
-        )
-
-        area_field.setPrecision(
-            2
+            QgsField(
+                "adj_gnd_area_width_km",
+                QVariant.Double,
+                len=20,
+                prec=1
+            )
         )
 
         output_fields.append(
-            area_field
+            QgsField(
+                "max_density_ppl_km2_in_ovgrb",
+                QVariant.Double,
+                len=20,
+                prec=2
+            )
+        )
+
+        output_fields.append(
+            QgsField(
+                "avg_density_ppl_km2_adj",
+                QVariant.Double,
+                len=20,
+                prec=2
+            )
+        )
+
+        output_fields.append(
+            QgsField(
+                "adj_area_km2",
+                QVariant.Double,
+                len=20,
+                prec=2
+            )
         )
 
         # ---------------------------------------------------------
@@ -911,7 +1414,7 @@ class PopulationDensityCalculatorAlgorithm(
             context,
             output_fields,
             QgsWkbTypes.MultiPolygon,
-            population_source.sourceCrs()
+            target_crs
         )
 
         if sink is None:
@@ -922,10 +1425,9 @@ class PopulationDensityCalculatorAlgorithm(
                 )
             )
 
-        output_area_km2 = (
-            output_geometry.area()
-            / 1_000_000.0
-        )
+        # ---------------------------------------------------------
+        # Write output feature
+        # ---------------------------------------------------------
 
         output_feature = QgsFeature(
             output_fields
@@ -936,22 +1438,30 @@ class PopulationDensityCalculatorAlgorithm(
         )
 
         output_feature.setAttributes([
+            input_type_label,
+            cv_width_m,
+            grb_width_m,
             "Adjacent Area",
-            adj_area_width_km,
+            adjacent_width_km,
             maximum_density,
-            avg_adj_area_density,
-            output_area_km2
+            average_density,
+            output_area_km2,
         ])
 
-        sink.addFeature(
+        if not sink.addFeature(
             output_feature,
-            QgsFeatureSink.Flag.FastInsert
-        )
+            QgsFeatureSink.FastInsert
+        ):
+            raise QgsProcessingException(
+                self.tr(
+                    "The output feature could not be written "
+                    "to the destination layer."
+                )
+            )
 
         feedback.pushInfo(
             self.tr(
-                "Population density calculation "
-                "completed."
+                "Population density calculation completed."
             )
         )
 
@@ -963,14 +1473,12 @@ class PopulationDensityCalculatorAlgorithm(
         """
         Technical algorithm identifier.
         """
-
         return "calculate_population_density"
 
     def displayName(self):
         """
         User-visible algorithm name.
         """
-
         return self.tr(
             "Calculate Population Density"
         )
@@ -979,7 +1487,6 @@ class PopulationDensityCalculatorAlgorithm(
         """
         User-visible Processing group name.
         """
-
         return self.tr(
             "SORA Tools"
         )
@@ -988,12 +1495,11 @@ class PopulationDensityCalculatorAlgorithm(
         """
         Technical Processing group identifier.
         """
-
         return "sora_tools"
 
     def tr(self, string):
         return QCoreApplication.translate(
-            "Processing",
+            "PopulationDensityCalculator",
             string
         )
 
@@ -1001,30 +1507,34 @@ class PopulationDensityCalculatorAlgorithm(
         return self.tr(
             """
             Calculates the maximum population density within the outer boundary of the Ground Risk Buffer and the average population density within the Adjacent Ground Area.
-
-            <b>Input Area Layer:</b> Select the complete ground area enclosed by the outer boundary of the Ground Risk Buffer. A single polygon or multiple polygons that dissolve into one polygon are accepted. Enable <i>Selected features only</i> to process only the selected polygons. Interior holes are filled automatically, and height values are removed.
-
+            <b>Input Geometry Layer:</b> Select a polygon layer. A single polygon or multiple polygons that dissolve into one polygon part are accepted. Enable <i>Selected features only</i> to process only the selected polygons. Interior holes are filled automatically. Z and M values are removed.
+            <b>Input Geometry Type:</b>
+            <i>Outer Limit Ground Risk Buffer</i>: The input already represents the complete ground area enclosed by the outer boundary of the Ground Risk Buffer. No additional CV or GRB buffer is applied.
+            <i>Flight Geometry (Operational Volume)</i>: The input is first buffered by the Contingency Volume width and then by the Ground Risk Buffer width.
+            <b>Contingency Volume width (m):</b> Additional outward buffer distance in metres. A value of 0 applies no CV buffer; use 0 if the input already represents the Contingency Volume. This field is only shown in Flight Geometry mode.
+            <b>Ground Risk Buffer width (m):</b> Additional outward buffer distance in metres, applied to the Contingency Volume. This field is only shown in Flight Geometry mode.
             <b>Population Density Layer (SORA):</b> Download intrinsisches-bodenrisiko_sora_200_2056.gpkg (or intrinsisches-bodenrisiko_sora_100_2056.gpkg according to your procedures) from <a href="https://data.geo.admin.ch/browser/index.html#/collections/ch.bazl.intrinsisches-bodenrisiko_sora/items/intrinsisches-bodenrisiko_sora?.asset=asset-intrinsisches-bodenrisiko_sora_200_2056-gpkg">data.geo.admin.ch</a>, drag and drop it into QGIS, and select it.
-
             <b>Population density field:</b> Select <code>density_pop_km2</code>.
-
             <b>Adjacent ground area width (km):</b> Default: 5.0 km. Adjust to your assessment.
 
-            <b>Output Polygon with Density Statistics:</b> Keep as a temporary layer or choose e.g. save to GeoPackage.
+            <b>Output Polygon with Density Statistics:</b> The output contains the Adjacent Area ring and its statistics. CV and GRB geometries are intermediate results and are not separate output layers. Keep the result as a temporary layer or save it, for example, to a GeoPackage.
 
             <b>Check Help Button below for more Information.</b>
             """
         )
 
     def helpUrl(self):
-        return (
-            "file:///"
-            + os.path.join(
+        help_path = os.path.abspath(
+            os.path.join(
                 os.path.dirname(__file__),
                 "help",
                 "calculate_population_density.html"
-            ).replace("\\", "/")
+            )
         )
+
+        return QUrl.fromLocalFile(
+            help_path
+        ).toString()
 
     def createInstance(self):
         return PopulationDensityCalculatorAlgorithm()
