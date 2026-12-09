@@ -3,145 +3,71 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-
     <title>Calculate Population Density</title>
-
     <style>
         body {
             font-family: Arial, sans-serif;
             max-width: 900px;
-            margin: 30px auto;
-            padding: 0 25px;
-            line-height: 1.6;
+            margin: 20px auto;
+            padding: 0 20px;
+            line-height: 1.45;
             color: #222;
         }
+        h1 { color: #2d5f35; margin: 0 0 8px; }
+        h2 { color: #3f7548; margin: 18px 0 6px; }
+        h3 { margin: 12px 0 4px; }
+        p { margin: 6px 0; }
+        ul, ol { margin: 4px 0; padding-left: 22px; }
+        li { margin: 2px 0; }
+        code { background-color: #eeeeee; padding: 1px 4px; }
+        a { color: #1769aa; }
+        a:hover { text-decoration: none; }
 
-        h1 {
-            color: #2d5f35;
+        .info, .warning {
+            padding: 8px 12px;
+            margin-top: 12px;
         }
-
-        h2 {
-            color: #3f7548;
-            margin-top: 25px;
-        }
-
-        h3 {
-            margin-top: 20px;
-        }
-
-        code {
-            background-color: #eeeeee;
-            padding: 2px 4px;
-        }
-
-        a {
-            color: #1769aa;
-        }
-
-        a:hover {
-            text-decoration: none;
-        }
-
-        .info {
-            background-color: #eaf4ea;
-            border: 1px solid #9bc49b;
-            padding: 12px;
-            margin-top: 20px;
-        }
-
-        .warning {
-            background-color: #fff3cd;
-            border: 1px solid #e0b94f;
-            padding: 12px;
-            margin-top: 20px;
-        }
+        .info p, .warning p { margin: 4px 0; }
+        .info { background-color: #eaf4ea; border: 1px solid #9bc49b; }
+        .warning { background-color: #fff3cd; border: 1px solid #e0b94f; }
 
         table {
             border-collapse: collapse;
             width: 100%;
-            margin-top: 15px;
+            margin-top: 8px;
         }
-
-        th,
-        td {
+        th, td {
             border: 1px solid #bbbbbb;
-            padding: 8px;
+            padding: 4px 8px;
             text-align: left;
             vertical-align: top;
         }
+        th { background-color: #eeeeee; }
 
-        th {
-            background-color: #eeeeee;
-        }
-
-        /* Input polygon: text on the left, illustration on the right */
+        /* Input layer: text on the left, illustration on the right */
         .parameter-layout {
             display: grid;
             grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-            gap: 28px;
+            gap: 20px;
             align-items: start;
-            margin-bottom: 24px;
         }
-
-        .parameter-text p:first-child {
-            margin-top: 0;
-        }
-
-        .parameter-figure {
-            margin: 0;
-        }
-
-        .parameter-figure a {
-            display: block;
-        }
-
+        .parameter-layout .parameter-text p:first-child { margin-top: 0; }
+        .parameter-figure { margin: 0; }
+        .parameter-figure a { display: block; }
         .parameter-figure img {
             display: block;
             width: 100%;
-            max-width: 420px;
+            max-width: 380px;
             height: auto;
             margin: 0 auto;
         }
 
-        /* Move the input polygon illustration slightly upward */
-        .parameter-layout--input .parameter-figure {
-            margin-top: -18px;
-        }
-
         /* Adjacent Ground Area: text above a larger illustration */
-        .parameter-width {
-            margin-bottom: 28px;
-        }
+        .parameter-figure--wide { max-width: 640px; margin: 10px auto 0; }
+        .parameter-figure--wide img { max-width: none; }
 
-        .parameter-width > p:first-child {
-            margin-top: 0;
-        }
-
-        .parameter-figure--wide {
-            max-width: 680px;
-            margin: 20px auto 0;
-        }
-
-        .parameter-figure--wide img {
-            width: 100%;
-            max-width: none;
-            height: auto;
-        }
-
-        /* Layout for narrow windows */
         @media (max-width: 700px) {
-            .parameter-layout {
-                grid-template-columns: 1fr;
-                gap: 16px;
-            }
-
-            .parameter-layout--input .parameter-figure {
-                margin-top: 0;
-            }
-
-            .parameter-figure--wide {
-                margin-top: 16px;
-            }
+            .parameter-layout { grid-template-columns: 1fr; gap: 10px; }
         }
     </style>
 </head>
@@ -150,42 +76,53 @@
     <h1>Calculate Population Density</h1>
 
     <p>
-        This algorithm calculates the maximum population density
-        within the Outer Limit Ground Risk Buffer and the arithmetic
-        average population density within the Adjacent Ground Area.
+        Calculates the maximum population density within the Outer Limit
+        Ground Risk Buffer and the average population density within the
+        Adjacent Ground Area.
     </p>
+
+    <div class="info">
+        <strong>SORA 2.5 calculators:</strong>
+        The FOCA provides online calculators for the main steps of SORA 2.5
+        on the
+        <a
+            href="https://www.bazl.admin.ch/de/sora-de"
+            target="_blank"
+            rel="noopener noreferrer"
+        >SORA page of the FOCA</a>,
+        where you also find further information on SORA.
+        You can use them together with this tool when preparing your application.
+    </div>
 
     <h2>Input parameters</h2>
 
-    <h3>Outer Limit Ground Risk Buffer</h3>
-
-    <div class="parameter-layout parameter-layout--input">
+    <h3>Input Geometry Layer</h3>
+    <div class="parameter-layout">
         <div class="parameter-text">
             <p>
-                Polygon layer representing the complete ground area enclosed
-                by the outer boundary of the Ground Risk Buffer.
-                This includes the Operational Volume
-                (Flight Geography + Contingency Volume)
-                and the Ground Risk Buffer.
+                Polygon layer representing either the Flight Geometry or an
+                already prepared Outer Limit Ground Risk Buffer, i.e. the
+                complete ground area enclosed by the outer boundary of the
+                Ground Risk Buffer (Flight Geography + Contingency Volume +
+                Ground Risk Buffer).
             </p>
-
             <p>
-                The input may contain a single polygon or multiple polygons
-                that form one polygon part after merging. It is possible to enable <i>Selected features only</i> to process only the selected polygons.
-                A valid source coordinate sytem must be defined.
+                Multiple polygons are accepted if they form one polygon part
+                after merging. Enable <i>Selected features only</i> to process
+                only the selected polygons. A valid source coordinate system
+                must be defined.
             </p>
         </div>
-
         <figure class="parameter-figure">
             <a
                 href="./ovgrb.png"
                 target="_blank"
                 rel="noopener noreferrer"
-                aria-label="Open the input polygon diagram at full size"
+                aria-label="Open the Outer Limit Ground Risk Buffer diagram at full size"
             >
                 <img
                     src="./ovgrb.png"
-                    alt="The input polygon includes Flight Geography,
+                    alt="The Outer Limit Ground Risk Buffer includes Flight Geography,
                          Contingency Volume and Ground Risk Buffer.
                          Its outer boundary is highlighted in purple."
                 >
@@ -193,167 +130,112 @@
         </figure>
     </div>
 
-    <h3>Population Density Layer</h3>
+    <h3>Input Geometry Type</h3>
+    <ul>
+        <li>
+            <strong>Outer Limit Ground Risk Buffer:</strong>
+            The input already represents the complete ground area. No
+            additional CV or GRB buffer is applied.
+        </li>
+        <li>
+            <strong>Flight Geometry:</strong>
+            The input is first buffered by the Contingency Volume width and
+            then by the Ground Risk Buffer width.
+        </li>
+    </ul>
 
+    <h3>Contingency Volume Width (m) / Ground Risk Buffer Width (m)</h3>
     <p>
-        Polygon layer containing population-density values.
+        Additional outward buffer distances in metres. The Ground Risk Buffer
+        is applied to the Contingency Volume. A CV width of 0 applies no CV
+        buffer; use 0 if the input already represents the Contingency Volume.
+        Both fields are only shown in Flight Geometry mode.
     </p>
 
+    <h3>Population Density Layer and Field</h3>
     <p>
-        Data source:
+        Polygon layer with population-density values in people per square
+        kilometre. Download
+        <code>intrinsisches-bodenrisiko_sora_200_2056.gpkg</code> (or
+        <code>intrinsisches-bodenrisiko_sora_100_2056.gpkg</code> according
+        to your procedures) from
         <a
             href="https://data.geo.admin.ch/browser/index.html#/collections/ch.bazl.intrinsisches-bodenrisiko_sora/items/intrinsisches-bodenrisiko_sora?.asset=asset-intrinsisches-bodenrisiko_sora_200_2056-gpkg"
             target="_blank"
             rel="noopener noreferrer"
-        >
-            SORA intrinsic ground risk dataset – data access
-        </a>.
-        Download the GeoPackage
-        <code>intrinsisches-bodenrisiko_sora_200_2056.gpkg</code>
-        or
-        <code>intrinsisches-bodenrisiko_sora_100_2056.gpkg</code>
-        according to your procedures and load it into QGIS
-        (drag and drop) before running the algorithm.
-    </p>
-
-    <h3>Population Density Field</h3>
-
-    <p>
-        Numeric field containing population-density values
-        in people per square kilometre.
-        When using the SORA dataset linked above, select
-        <code>density_pop_km2</code>.
+        >data.geo.admin.ch</a>
+        and load it into QGIS (drag and drop). For this dataset, select the
+        field <code>density_pop_km2</code>.
     </p>
 
     <h3>Adjacent Ground Area Width</h3>
-
-    <div class="parameter-width">
-        <p>
-            Width of the Adjacent Ground Area around the
-            Outer Limit Ground Risk Buffer, entered in kilometres.
-            The width is measured outward from the outer boundary
-            of the input polygon.
-        </p>
-
-        <p>
-            For example, <code>5.0</code> means a
-            5-kilometre-wide adjacent area.
-        </p>
-
-        <figure class="parameter-figure parameter-figure--wide">
-            <a
-                href="./groundarea_width.png"
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="Open the adjacent ground area diagram at full size"
-            >
-                <img
-                    src="./groundarea_width.png"
-                    alt="Adjacent Ground Area extending outward from the
-                         input polygon boundary. Its width is based on the
-                         distance the UAS can travel in 3 minutes,
-                         with a minimum of 5 km and a maximum of 35 km."
-                >
-            </a>
-        </figure>
-    </div>
-
-    <h2>Input preparation</h2>
-
     <p>
-        Before calculating population-density statistics, the input area
-        is processed as follows:
+        Width of the Adjacent Ground Area in kilometres, measured outward
+        from the outer boundary of the Outer Limit Ground Risk Buffer.
+        For example, <code>5.0</code> means a 5-kilometre-wide adjacent area.
     </p>
-
-    <ol>
-        <li>
-            The input is reprojected to EPSG:2056 when necessary.
-        </li>
-        <li>
-            Z values (elevation) and M values (measures) are removed.
-            Only the XY footprint is used; altitude is not considered.
-        </li>
-        <li>
-            Input polygons are dissolved into one polygon.
-        </li>
-        <li>
-            All interior holes are filled, regardless of their size.
-        </li>
-        <li>
-            The result must contain exactly one non-empty polygon part.
-            Inputs that remain empty or contain multiple polygon parts
-            are rejected.
-        </li>
-    </ol>
-
-    <div class="warning">
-        <p>
-            Filling interior holes adds these areas to the input area.
-            Population-density values within the filled areas are therefore
-            included in the maximum-density calculation.
-        </p>
-    </div>
+    <figure class="parameter-figure parameter-figure--wide">
+        <a
+            href="./groundarea_width.png"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Open the adjacent ground area diagram at full size"
+        >
+            <img
+                src="./groundarea_width.png"
+                alt="Adjacent Ground Area extending outward from the
+                     Outer Limit Ground Risk Buffer boundary. Its width is
+                     based on the distance the UAS can travel in 3 minutes,
+                     with a minimum of 5 km and a maximum of 35 km."
+            >
+        </a>
+    </figure>
 
     <h2>Calculation</h2>
-
+    <ol>
+        <li>The input is reprojected to EPSG:2056 when necessary.</li>
+        <li>Z and M values are removed; only the XY footprint is used.</li>
+        <li>Input polygons are dissolved and all interior holes are filled,
+            regardless of their size. The result must be exactly one
+            non-empty polygon part; otherwise the input is rejected.</li>
+        <li>In Flight Geometry mode, the CV and GRB buffers are applied to
+            create the Outer Limit Ground Risk Buffer.</li>
+        <li>The maximum density is taken from the population-density polygons
+            intersecting the Outer Limit Ground Risk Buffer.</li>
+        <li>The average density is the arithmetic average of the valid values
+            intersecting the Adjacent Ground Area.</li>
+    </ol>
     <p>
-        The maximum population density is calculated from the
-        population-density polygons intersecting the
-        Outer Limit Ground Risk Buffer.
+        Areas not covered by the Population Density Layer are excluded rather
+        than assigned a density of zero.
     </p>
-
-    <p>
-        The average population density is calculated as the
-        arithmetic average of valid population-density values
-        intersecting the Adjacent Ground Area.
-    </p>
-
-    <p>
-        Areas not covered by the Population Density Layer are excluded
-        from the calculations rather than assigned a density of zero.
-    </p>
+    <div class="warning">
+        Filling interior holes adds these areas to the input area. Their
+        population-density values are therefore included in the
+        maximum-density calculation.
+    </div>
 
     <h2>Results</h2>
     <p>
-        The tool creates an output polygon of the adjacent area containing the calculated
-        population-density statistics. The values are stored in the layer's
-        attribute table, not displayed directly on the map.
+        The output is a polygon of the Adjacent Ground Area. The statistics
+        are stored in its attribute table, right-click the layer and select
+        <em>Open Attribute Table</em>.
     </p>
-
-    <h3>Viewing the results</h3>
-
-    <p>
-        After the calculation, right-click
-        <em>Output Polygon with Density Statistics</em>
-        in the Layers panel and select <em>Open Attribute Table</em>
-        to view the calculated values.
-    </p>
-
-    <h3>Saving the results</h3>
-
     <ul>
         <li>
-            <strong>Create temporary layer:</strong>
-            Use this option to view the result without choosing a file location.
-            The result is temporary and must be saved separately if you want
-            to keep it after closing QGIS. Saving the QGIS project alone
-            does not preserve the temporary layer.
-                <p>
-            To save a temporary result later, right-click the output layer
-            in the Layers panel and select
+            <strong>Temporary layer:</strong>
+            The result is lost when QGIS is closed; saving the project alone
+            does not preserve it. To keep it, right-click the layer and select
             <em>Export → Save Features As…</em>.
         </li>
         <li>
             <strong>Save to File:</strong>
-            Click the <em>…</em> button next to the output field and select
-            <em>Save to File…</em>. Choose a location and filename
-            to save the result permanently, for example as a GeoPackage
-            (<code>.gpkg</code>).
+            Click <em>…</em> next to the output field, select
+            <em>Save to File…</em> and choose a location, for example a
+            GeoPackage (<code>.gpkg</code>).
         </li>
     </ul>
 
-
-    </p>
     <table>
         <thead>
             <tr>
@@ -361,72 +243,46 @@
                 <th scope="col">Description</th>
             </tr>
         </thead>
-
         <tbody>
             <tr>
-                <td>
-                    <code>area_type</code>
-                </td>
-                <td>
-                    Type of the output polygon.
-                </td>
+                <td><code>input_type</code></td>
+                <td>Selected Input Geometry Type.</td>
             </tr>
-
             <tr>
-                <td>
-                    <code>max_density_ppl_km2_in_ovgrb</code>
-                </td>
-                <td>
-                    Maximum population density within the
-                    Outer Limit Ground Risk Buffer in people/km2.
-                </td>
+                <td><code>cv_width_m</code></td>
+                <td>Contingency Volume width in metres (NULL for Outer Limit Ground Risk Buffer input).</td>
             </tr>
-
             <tr>
-                <td>
-                    <code>avg_density_ppl_km2_adj</code>
-                </td>
-                <td>
-                    Arithmetic average of population-density
-                    values within the Adjacent Ground Area in people/km2.
-                </td>
+                <td><code>grb_width_m</code></td>
+                <td>Ground Risk Buffer width in metres (NULL for Outer Limit Ground Risk Buffer input).</td>
             </tr>
-
             <tr>
-                <td>
-                    <code>adj_gnd_area_width_km</code>
-                </td>
-                <td>
-                    Width of the Adjacent Ground Area in kilometres.
-                </td>
+                <td><code>area_type</code></td>
+                <td>Type of the output polygon (Adjacent Area).</td>
             </tr>
-
             <tr>
-                <td>
-                    <code>adj_area_km2</code>
-                </td>
-                <td>
-                    Area of the Adjacent Ground Area in km2.
-                </td>
+                <td><code>adj_area_width_km</code></td>
+                <td>Width of the Adjacent Ground Area in kilometres.</td>
+            </tr>
+            <tr>
+                <td><code>max_density_ov_grb_ppl_km2</code></td>
+                <td>Maximum population density within the Outer Limit Ground Risk Buffer in people/km².</td>
+            </tr>
+            <tr>
+                <td><code>avg_density_adj_area_ppl_km2</code></td>
+                <td>Arithmetic average population density within the Adjacent Ground Area in people/km².</td>
             </tr>
         </tbody>
     </table>
 
-    <div class="info">
-        <strong>Further information:</strong>
-
-        <p>
-            For more information on
-            <strong>Specific Operations Risk Assessment (SORA)</strong>,
-            please consult the
-            <a
-                href="https://www.bazl.admin.ch/de/sora-de"
-                target="_blank"
-                rel="noopener noreferrer"
-            >
-                official BAZL SORA information page
-            </a>.
-        </p>
+    <div class="warning">
+        <strong>Disclaimer and responsibility:</strong>
+        This tool is provided for guidance only and has no legal effect; only
+        the assessment by the FOCA is binding. Correct use is the
+        responsibility of the user: check that the inputs, buffer widths and
+        population data match your operation and procedures, and verify the
+        results before using them in a SORA application. The applicant
+        remains responsible for justifying all values used in the application.
     </div>
 </body>
 </html>
