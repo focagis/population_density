@@ -244,7 +244,7 @@ class PopulationDensityCalculatorAlgorithm(
         area_parameter.setHelp(
             self.tr(
                 "Polygon layer representing either the Flight Geometry "
-                "(Operational Volume) or an already prepared Outer Limit "
+                " or an already prepared Outer Limit "
                 "Ground Risk Buffer.\n\n"
                 "Choose the corresponding Input Geometry Type below.\n\n"
                 "A single polygon or multiple polygons that dissolve "
@@ -269,7 +269,7 @@ class PopulationDensityCalculatorAlgorithm(
             self.tr("Input Geometry Type"),
             options=[
                 self.tr(
-                    "Flight Geometry (Operational Volume)"
+                    "Flight Geometry"
                 ),
                 self.tr(
                     "Outer Limit Ground Risk Buffer"
@@ -280,7 +280,7 @@ class PopulationDensityCalculatorAlgorithm(
 
         input_type_parameter.setHelp(
             self.tr(
-                "Flight Geometry (Operational Volume): the input is "
+                "Flight Geometry: the input is "
                 "first buffered by the Contingency Volume width and "
                 "then by the Ground Risk Buffer width.\n\n"
                 "Outer Limit Ground Risk Buffer: the input already "
@@ -318,7 +318,7 @@ class PopulationDensityCalculatorAlgorithm(
                 "to create the Contingency Volume from the input.\n\n"
                 "A value of 0 applies no CV buffer. Use 0 if your "
                 "input already represents the Contingency Volume.\n\n"
-                "Only used in Flight Geometry (Operational Volume) "
+                "Only used in Flight Geometry"
                 "mode. In Outer Limit Ground Risk Buffer mode, "
                 "this value is ignored."
             )
@@ -352,7 +352,7 @@ class PopulationDensityCalculatorAlgorithm(
                 "applied to the Contingency Volume to create "
                 "the Outer Limit Ground Risk Buffer.\n\n"
                 "Must be greater than 0 in Flight Geometry "
-                "(Operational Volume) mode.\n\n"
+                "mode.\n\n"
                 "In Outer Limit Ground Risk Buffer mode, "
                 "this value is ignored."
             )
@@ -545,6 +545,16 @@ class PopulationDensityCalculatorAlgorithm(
             return None
 
         return density
+    
+
+    def round_output_value(self, value):
+        """Round an output value to one decimal place, preserving NULL."""
+
+        if value is None:
+            return None
+
+        return round(float(value), 1)
+    
 
     def _has_positive_area(self, feature):
         """
@@ -776,7 +786,7 @@ class PopulationDensityCalculatorAlgorithm(
                     self.tr(
                         "The Ground Risk Buffer width must be "
                         "greater than 0 when processing "
-                        "Flight Geometry (Operational Volume)."
+                        "Flight Geometry."
                     )
                 )
 
@@ -1007,7 +1017,7 @@ class PopulationDensityCalculatorAlgorithm(
 
         if input_type == self.FLIGHT_GEOMETRY:
             input_type_label = (
-                "Flight Geometry (Operational Volume)"
+                "Flight Geometry"
             )
 
             if cv_width_m > 0:
@@ -1334,6 +1344,11 @@ class PopulationDensityCalculatorAlgorithm(
         # Define output fields
         # ---------------------------------------------------------
 
+        
+        # Round all numeric output attributes to two decimal places.
+        maximum_density = self.round_output_value(maximum_density)
+        average_density = self.round_output_value(average_density)
+
         output_fields = QgsFields()
 
         output_fields.append(
@@ -1370,7 +1385,7 @@ class PopulationDensityCalculatorAlgorithm(
 
         output_fields.append(
             QgsField(
-                "adj_gnd_area_width_km",
+                "adj_area_width_km",
                 QVariant.Double,
                 len=20,
                 prec=1
@@ -1379,30 +1394,22 @@ class PopulationDensityCalculatorAlgorithm(
 
         output_fields.append(
             QgsField(
-                "max_density_ppl_km2_in_ovgrb",
+                "max_density_ov_grb_ppl_km2",
                 QVariant.Double,
                 len=20,
-                prec=2
+                prec=1
             )
         )
 
         output_fields.append(
             QgsField(
-                "avg_density_ppl_km2_adj",
+                "avg_density_adj_area_ppl_km2",
                 QVariant.Double,
                 len=20,
-                prec=2
+                prec=1
             )
         )
 
-        output_fields.append(
-            QgsField(
-                "adj_area_km2",
-                QVariant.Double,
-                len=20,
-                prec=2
-            )
-        )
 
         # ---------------------------------------------------------
         # Create output sink
@@ -1437,16 +1444,26 @@ class PopulationDensityCalculatorAlgorithm(
             output_geometry
         )
 
-        output_feature.setAttributes([
-            input_type_label,
-            cv_width_m,
-            grb_width_m,
-            "Adjacent Area",
-            adjacent_width_km,
-            maximum_density,
-            average_density,
-            output_area_km2,
-        ])
+        #if the input type is OV grb -> these values shall be NULL
+        if input_type == self.OUTER_LIMIT_GRB:
+            cv_width_attribute = None
+            grb_width_attribute = None
+        else:
+            cv_width_attribute = cv_width_m
+            grb_width_attribute = grb_width_m
+
+            
+        output_feature.setAttributes(
+            [
+                input_type_label,
+                cv_width_attribute,
+                grb_width_attribute,
+                "Adjacent Area",
+                adjacent_width_km,
+                maximum_density,
+                average_density
+            ]
+        )
 
         if not sink.addFeature(
             output_feature,
@@ -1507,18 +1524,16 @@ class PopulationDensityCalculatorAlgorithm(
         return self.tr(
             """
             Calculates the maximum population density within the outer boundary of the Ground Risk Buffer and the average population density within the Adjacent Ground Area.
-            <b>Input Geometry Layer:</b> Select a polygon layer. A single polygon or multiple polygons that dissolve into one polygon part are accepted. Enable <i>Selected features only</i> to process only the selected polygons. Interior holes are filled automatically. Z and M values are removed.
+            <b>Input Geometry Layer:</b> Select a polygon layer. A single polygon or multiple polygons that dissolve into one polygon part are accepted. Interior holes are filled automatically.
             <b>Input Geometry Type:</b>
             <i>Outer Limit Ground Risk Buffer</i>: The input already represents the complete ground area enclosed by the outer boundary of the Ground Risk Buffer. No additional CV or GRB buffer is applied.
-            <i>Flight Geometry (Operational Volume)</i>: The input is first buffered by the Contingency Volume width and then by the Ground Risk Buffer width.
-            <b>Contingency Volume width (m):</b> Additional outward buffer distance in metres. A value of 0 applies no CV buffer; use 0 if the input already represents the Contingency Volume. This field is only shown in Flight Geometry mode.
+            <i>Flight Geometry</i>: The input is first buffered by the Contingency Volume width and then by the Ground Risk Buffer width.
+            <b>Contingency Volume width (m):</b> Additional outward buffer distance in metres. A value of 0 applies no CV buffer. Use 0 if the input already represents the Contingency Volume. This field is only shown in Flight Geometry mode.
             <b>Ground Risk Buffer width (m):</b> Additional outward buffer distance in metres, applied to the Contingency Volume. This field is only shown in Flight Geometry mode.
             <b>Population Density Layer (SORA):</b> Download intrinsisches-bodenrisiko_sora_200_2056.gpkg (or intrinsisches-bodenrisiko_sora_100_2056.gpkg according to your procedures) from <a href="https://data.geo.admin.ch/browser/index.html#/collections/ch.bazl.intrinsisches-bodenrisiko_sora/items/intrinsisches-bodenrisiko_sora?.asset=asset-intrinsisches-bodenrisiko_sora_200_2056-gpkg">data.geo.admin.ch</a>, drag and drop it into QGIS, and select it.
             <b>Population density field:</b> Select <code>density_pop_km2</code>.
             <b>Adjacent ground area width (km):</b> Default: 5.0 km. Adjust to your assessment.
-
-            <b>Output Polygon with Density Statistics:</b> The output contains the Adjacent Area ring and its statistics. CV and GRB geometries are intermediate results and are not separate output layers. Keep the result as a temporary layer or save it, for example, to a GeoPackage.
-
+            <b>Output Polygon with Density Statistics:</b> The output contains the Adjacent Area ring and all statistics. CV and GRB geometries are intermediate results and are not separate output layers. Keep the result as a temporary layer or save it, for example, to a GeoPackage.
             <b>Check Help Button below for more Information.</b>
             """
         )
