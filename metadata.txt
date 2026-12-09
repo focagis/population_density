@@ -1,19 +1,13 @@
 [general]
 name=Population Density Calculator
-description=Calculates maximum population density within the Ground Risk Buffer and mean density in the Adjacent Ground Area.
+description=Calculates population-density statistics for SORA ground risk assessments.
 version=0.1.0
-qgisMinimumVersion=3.0
+qgisMinimumVersion=3.28
 qgisMaximumVersion=3.99
 author=BAZL
 email=gis@bazl.admin.ch
 
-about=A QGIS Processing plugin for calculating population-density statistics for SORA assessments in Switzerland.
-    Calculates the maximum population density within the complete ground area enclosed by the outer boundary of the Ground Risk Buffer.
-    Calculates the mean population density within the Adjacent Ground Area.
-    Supports selected input polygons and a configurable adjacent ground area width.
-    Requires a population-density layer with density values in people per square kilometre (SORA dataset).
-    Areas outside the population-density dataset coverage are excluded from the statistics.
-    Results are written to the attribute table of the output polygon.
+about=Calculates the maximum population density within the outer boundary of the Ground Risk Buffer and the mean population density within the Adjacent Ground Area. Accepts a Flight Geometry (CV and GRB buffers are applied by the tool) or an already prepared Outer Limit Ground Risk Buffer. 	Supports selected input polygons and a configurable adjacent ground area width. Requires the SORA population-density layer (from data.geo.admin.ch). This tool is provided for guidance only and has no legal effect; only the assessment by the FOCA is binding.
 
 homepage=https://github.com/focagis/population_density
 repository=https://github.com/focagis/population_density
@@ -28,4 +22,4 @@ experimental=False
 deprecated=False
 server=False
 
-changelog=0.1.0
+changelog=0.1.0 Initial release
