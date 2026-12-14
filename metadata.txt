@@ -5,9 +5,9 @@ version=0.1.0
 qgisMinimumVersion=3.28
 qgisMaximumVersion=3.99
 author=BAZL
-email=gis@bazl.admin.ch
+email=rpas@bazl.admin.ch
 
-about=Calculates the maximum population density within the outer boundary of the Ground Risk Buffer and the mean population density within the Adjacent Ground Area. Accepts a Flight Geometry (CV and GRB buffers are applied by the tool) or an already prepared Outer Limit Ground Risk Buffer. 	Supports selected input polygons and a configurable adjacent ground area width. Requires the SORA population-density layer (from data.geo.admin.ch). This tool is provided for guidance only and has no legal effect; only the assessment by the FOCA is binding.
+about=Calculates the maximum population density within the outer boundary of the Ground Risk Buffer and the mean population density within the Adjacent Ground Area. Accepts a Flight Geometry (CV and GRB buffers are applied by the tool) or an already prepared Outer Limit Ground Risk Buffer. 	Supports selected input polygons and a configurable adjacent ground area width. Requires the SORA population-density layer (from data.geo.admin.ch, Switzerland). This tool is provided for guidance only and has no legal effect; only the assessment by the FOCA is binding.
 
 homepage=https://github.com/focagis/population_density
 repository=https://github.com/focagis/population_density
